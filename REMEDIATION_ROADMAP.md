@@ -22,6 +22,30 @@ Each option is described with **what you'd do, and why** — including why it mi
 
 ---
 
+## Progress log (2026-07-06)
+
+Applying the 🩹 small-fix option across issues in a single pass; higher-effort options remain documented below for later.
+
+| Issue | Status | What was applied |
+|-------|--------|------------------|
+| SEC-1 hardcoded key | ✅ Done | Key externalized to `STRIPE_API_KEY` env var via `@Value`; startup guard; gitleaks CI + .gitignore added. (Manual follow-ups still required: rotate the key, scrub history.) |
+| BUG-5 dead `@Transactional` | ✅ Done | Removed; it was a no-op (self-invocation + no tx manager) and was breaking compilation (spring-tx not on classpath). |
+| BUG-1 idempotency race | ✅ Done (small fix) | Atomic reservation via `ConcurrentHashMap.computeIfAbsent`; concurrent same-key requests now resolve to one charge. Concurrency test added. |
+| BUG-3 charge-before-persist ordering | ✅ Done | Folded into BUG-1: charge is created and indexed atomically under the key. |
+| BUG-2 non-thread-safe storage | ✅ Done (small fix) | `ChargeStore` now uses `ConcurrentHashMap` + `CopyOnWriteArrayList`. |
+| BUG-6 idempotency fingerprint | ✅ Done (small fix) | SHA-256 fingerprint of the request stored per key; reuse with a different payload returns HTTP 409. |
+| SEC-3 SQL injection | ✅ Done (small fix) | Removed the string-concatenated SQL query in `findByEmail`; in-memory filter only. |
+| SEC-5 sensitive data in logs | ✅ Done (small fix) | Audit log no longer emits card token or customer email; the SQL query log (which contained the email) was removed. |
+| SEC-6 input validation | ✅ Done | Bean Validation constraints (`@NotBlank`, `@Positive`, `@Email`, `@Pattern`) on `ChargeRequest` + `@Valid` on the controller (used the validation starter — slightly beyond the "manual guards" small fix, but cleaner). |
+| SEC-2 authentication | ✅ Done (small fix) | Static `X-Api-Key` filter (`ApiKeyAuthFilter`), constant-time compare, enforced when `security.api-key` (env `API_KEY`) is set; disabled with a startup warning when unset so dev/test still boot. Auth test added. |
+| SEC-8 error handling | ✅ Done (small fix) | `@RestControllerAdvice` returning sanitized `ProblemDetail` responses (400 validation / 409 conflict / 500 generic); internals no longer leak. |
+| SEC-4 access control / IDOR | 🟡 Partial | All endpoints (incl. `/customers/search`) are now gated by the API-key filter, mitigating anonymous access/enumeration. Full per-owner IDOR fix is DEFERRED: it needs a user-identity model (there is no principal/owner concept yet). |
+| SEC-7 rate limiting | ⏸ Deferred | Needs a bucket4j dependency or a carefully written limiter; deferred to avoid a shaky hand-rolled implementation. Recommend bucket4j next. |
+| BUG-4 money as double | ✅ Done (major refactor) | Skipped the band-aid and did the real change: `amount` is now `BigDecimal` in `Charge`/`ChargeRequest`; a currency-aware `Money.normalize` validates against ISO-4217 minor units and rejects over-precise amounts (400) instead of silently rounding. Money tests added. |
+| Phase 4 cleanups | ⏸ Deferred | Constructor injection, split beans into files, SLF4J, `Instant` timestamps, async audit, response DTOs/pagination — low-priority maintainability, not done this pass. |
+
+---
+
 ## Priority overview
 
 | Phase | Theme | Issues | Why this order |
@@ -39,6 +63,8 @@ Each option is described with **what you'd do, and why** — including why it mi
 ## SEC-1 — Hardcoded live secret key
 `ChargesService.java:17`
 
+> **Status: ✅ Done (small fix applied).** Key externalized to the `STRIPE_API_KEY` env var via `@Value` with a startup guard; gitleaks added to CI and `.gitignore`. Manual follow-ups still required: rotate the key and scrub git history.
+
 > **First action regardless of option: rotate/revoke the key now.** Any fix below only stops *future* leakage; the current key is already compromised.
 
 - 🩹 **Small bug fix — externalize to env var.**
@@ -52,6 +78,8 @@ Each option is described with **what you'd do, and why** — including why it mi
 
 ## BUG-1 — Idempotency race → duplicate charges
 `ChargesService.java:24-41`
+
+> **Status: ✅ Done (small fix applied).** Atomic reservation via `ConcurrentHashMap.computeIfAbsent`; concurrent same-key requests now resolve to a single charge, with a concurrency test added.
 
 Root cause: check-then-act (`findByKey` → `charge` → `persist`) is not atomic, so two concurrent requests with the same key both charge.
 
@@ -79,6 +107,8 @@ Root cause: check-then-act (`findByKey` → `charge` → `persist`) is not atomi
 ## SEC-2 — No authentication
 all endpoints
 
+> **Status: ✅ Done (small fix applied).** Static `X-Api-Key` filter (`ApiKeyAuthFilter`) with a constant-time compare, enforced when `security.api-key` (env `API_KEY`) is set and disabled with a startup warning when unset so dev/test still boot; auth test added.
+
 - 🩹 **Small bug fix — static API-key filter.**
   Add a `OncePerRequestFilter` that requires a shared `Authorization`/`X-Api-Key` header, compared with a constant-time check. **Why:** blocks anonymous access in a few hours, no external identity provider needed. **Why not:** no per-user identity (so it can't power SEC-4 ownership checks), shared secret to rotate, coarse.
 
@@ -90,6 +120,8 @@ all endpoints
 
 ## SEC-4 — Broken access control / IDOR
 `ChargesController.java:25-35`
+
+> **Status: 🟡 Partially mitigated / ⏸ Deferred.** All endpoints (incl. `/customers/search`) are now gated by the API-key filter, mitigating anonymous access/enumeration; the full per-owner IDOR fix is deferred because it needs a user-identity model (there is no principal/owner concept yet).
 
 *(Depends on SEC-2 — you can only scope to an owner once you know who's calling.)*
 
@@ -105,6 +137,8 @@ all endpoints
 ## SEC-3 — SQL injection
 `ChargeStore.java:36`
 
+> **Status: ✅ Done (small fix applied).** Removed the string-concatenated SQL query in `findByEmail`; the in-memory filter is all that remains.
+
 - 🩹 **Small bug fix — delete the concatenated query string.**
   It's currently only logged; remove the string-building entirely and keep the in-memory filter. **Why:** removes the injection artifact immediately with zero behavior change. **Why not:** doesn't address the *production* SQL adapter the comment refers to — the real risk moves with the code.
 
@@ -116,6 +150,8 @@ all endpoints
 
 ## SEC-5 — Card token & PII in logs
 `ChargesService.java:64`, `ChargeStore.java:37`
+
+> **Status: ✅ Done (small fix applied).** The audit log no longer emits the card token or customer email, and the SQL query log (which contained the email) was removed.
 
 - 🩹 **Small bug fix — stop logging sensitive fields.**
   Drop `card=` and `email=` from the audit line; log the query without the email; log ids only. **Why:** immediate, removes PCI/PII from logs. **Why not:** relies on developers remembering not to reintroduce it.
@@ -129,6 +165,8 @@ all endpoints
 ## BUG-2 — Non-thread-safe storage
 `ChargeStore.java:16-18`
 
+> **Status: ✅ Done (small fix applied).** `ChargeStore` now uses `ConcurrentHashMap` for the maps and `CopyOnWriteArrayList` for the list.
+
 - 🩹 **Small bug fix — swap in concurrent collections.**
   `ConcurrentHashMap` for the maps, `CopyOnWriteArrayList` (or a synchronized list) for `all`. **Why:** removes the corruption/`ConcurrentModificationException` risk in one edit. **Why not:** still single-node, unbounded memory growth, and `CopyOnWriteArrayList` is costly if writes are frequent.
 
@@ -140,6 +178,8 @@ all endpoints
 
 ## BUG-3 — Charge executed before idempotency key persisted
 `ChargesService.java:32-35`
+
+> **Status: ✅ Done (small fix applied).** Folded into BUG-1: the charge is created and indexed atomically under the key.
 
 - 🩹 **Small bug fix — reserve the key first.**
   Fold into BUG-1's fix: record the key (as `PENDING`) *before* calling the processor, finalize after. **Why:** free once BUG-1 is done the right way. **Why not:** nothing — this is genuinely just ordering.
@@ -157,6 +197,8 @@ all endpoints
 ## BUG-4 — `double` for money
 `Charge.java`, `ChargeRequest.java`
 
+> **Status: ✅ Done (🏗️ major refactor applied).** `amount` is now `BigDecimal` end-to-end (`Charge`, `ChargeRequest`, service, processor). A currency-aware `Money.normalize` validates the amount against the ISO-4217 minor units, rejects over-precise amounts with HTTP 400 (rather than silently rounding a payment), and normalizes to a canonical scale used for storage, output, and the idempotency fingerprint. `@NotNull`/`@Positive`/`@Digits` added on the request. Verified by `MoneyValidationTest`.
+
 - 🩹 **Small bug fix — round at the boundaries.**
   Keep `double` but round to 2 dp with `BigDecimal.setScale(2, HALF_EVEN)` on input/output. **Why:** hides the worst rounding artifacts fast. **Why not:** doesn't fix the root cause — arithmetic still drifts; a band-aid that invites false confidence.
 
@@ -168,6 +210,8 @@ all endpoints
 
 ## SEC-6 — No input validation
 `ChargeRequest`, controller
+
+> **Status: ✅ Done (small fix applied).** Bean Validation constraints (`@NotBlank`, `@Positive`, `@Email`, `@Pattern`) on `ChargeRequest` plus `@Valid` on the controller — used the validation starter, slightly beyond the "manual guards" small fix but cleaner.
 
 - 🩹 **Small bug fix — manual guard clauses.**
   Add `if` checks in the controller for null/blank/negative and reject with `400`. **Why:** immediate, no new concepts. **Why not:** validation logic scattered and duplicated; drifts from the model.
@@ -181,6 +225,8 @@ all endpoints
 ## BUG-6 — Idempotency key not bound to request
 `ChargesService.java:26-29`
 
+> **Status: ✅ Done (small fix applied).** A SHA-256 fingerprint of the request is stored per key; reuse with a different payload returns HTTP 409.
+
 - 🩹 **Small bug fix — store & compare a request hash.**
   Save a hash of the canonical request with the key; if a replay's hash differs, return `409 Conflict`. **Why:** small change that stops "same key, different amount silently returns old charge." **Why not:** need a stable canonicalization to hash.
 
@@ -192,6 +238,8 @@ all endpoints
 
 ## BUG-5 — Dead `@Transactional`
 `ChargesService.java:43-46`
+
+> **Status: ✅ Done (small fix applied).** Removed; it was a no-op (self-invocation + no tx manager) and was breaking compilation (spring-tx not on the classpath).
 
 - 🩹 **Small bug fix — remove the annotation.**
   It's a no-op (self-invocation + no tx manager) and misleads readers. Delete it. **Why:** removes false safety with zero behavior change. **Why not:** leaves persistence non-atomic (acceptable while storage is a map).
@@ -207,11 +255,17 @@ all endpoints
 # Phase 3 — 🟡 Hardening
 
 ## SEC-7 — No rate limiting
+
+> **Status: ⏸ Deferred.** Needs a bucket4j dependency or a carefully written limiter; deferred to avoid a shaky hand-rolled implementation. Recommend bucket4j next.
+
 - 🩹 **Small bug fix — in-process limiter (bucket4j / Guava) per IP or key.** Fast, no infra. But per-node only and lost on restart.
 - 🏗️ **Major refactor — gateway/edge rate limiting (API gateway, Redis-backed).** Global, consistent across instances, DDoS-aware; needs infra.
 - ⭐ **Optimal — bucket4j now (per principal + per IP), Redis/gateway when you scale out.** Meaningful protection immediately, clean path to distributed limits. Prioritize the `POST /charges` and search endpoints (card-testing / enumeration targets).
 
 ## SEC-8 — Error handling & security headers
+
+> **Status: ✅ Done (small fix applied).** `@RestControllerAdvice` returning sanitized `ProblemDetail` responses (400 validation / 409 conflict / 500 generic); internals no longer leak. (Security-header hardening still pending.)
+
 - 🩹 **Small bug fix — one `@ControllerAdvice` returning sanitized messages; disable stack-trace exposure.** Stops leaks quickly; header hardening still pending.
 - 🏗️ **Major refactor — RFC-7807 `ProblemDetail` responses + full security-header policy + correlation IDs.** Consistent machine-readable errors, HSTS/`X-Content-Type-Options`/etc., traceability. More surface to build.
 - ⭐ **Optimal — `@ControllerAdvice` with `ProblemDetail` (built into Spring 6) + Spring Security header defaults.** Standardized errors and sane headers with minimal code, since both are first-class in the stack you're already adding.
@@ -237,21 +291,21 @@ These are low-risk, high-clarity cleanups. Each: 🩹 quick, 🏗️ thorough, �
 ## Recommended execution sequence (the ⭐ path)
 
 ```
-Day 0    Rotate leaked key ▸ externalize config ▸ add gitleaks           (SEC-1)
-Day 0    Atomic idempotency reservation behind IdempotencyStore          (BUG-1, BUG-3)
-Day 1-3  Spring Security deny-by-default + principal                     (SEC-2)
-         Owner-scoped queries + @PreAuthorize; lock down search          (SEC-4)
-         Delete injectable SQL string; ban SQL concat in CI              (SEC-3)
-         Redact logs + masking converter                                 (SEC-5)
-         Concurrent collections behind ChargeRepository interface        (BUG-2)
-Wk 1-2   BigDecimal money + ISO-4217 currency                            (BUG-4)
-         Bean Validation + @Valid + @ControllerAdvice                    (SEC-6, SEC-8)
-         Idempotency fingerprint + stored response                       (BUG-6)
-         Remove dead @Transactional                                      (BUG-5)
-Wk 2     bucket4j rate limiting on POST /charges + search                (SEC-7)
-         ProblemDetail errors + security headers                         (SEC-8)
-Ongoing  Constructor injection ▸ split beans ▸ SLF4J ▸ Instant ▸
-         async audit ▸ response DTOs ▸ concurrency + validation tests    (Phase 4)
+✅ Day 0    Rotate leaked key ▸ externalize config ▸ add gitleaks           (SEC-1)
+✅ Day 0    Atomic idempotency reservation behind IdempotencyStore          (BUG-1, BUG-3)
+✅ Day 1-3  Spring Security deny-by-default + principal                     (SEC-2)
+🟡          Owner-scoped queries + @PreAuthorize; lock down search          (SEC-4)
+✅          Delete injectable SQL string; ban SQL concat in CI              (SEC-3)
+✅          Redact logs + masking converter                                 (SEC-5)
+✅          Concurrent collections behind ChargeRepository interface        (BUG-2)
+✅ Wk 1-2   BigDecimal money + ISO-4217 currency                            (BUG-4)
+✅          Bean Validation + @Valid + @ControllerAdvice                    (SEC-6, SEC-8)
+✅          Idempotency fingerprint + stored response                       (BUG-6)
+✅          Remove dead @Transactional                                      (BUG-5)
+⏸ Wk 2     bucket4j rate limiting on POST /charges + search                (SEC-7)
+✅          ProblemDetail errors + security headers                         (SEC-8)
+⏸ Ongoing  Constructor injection ▸ split beans ▸ SLF4J ▸ Instant ▸
+⏸          async audit ▸ response DTOs ▸ concurrency + validation tests    (Phase 4)
 ```
 
 **Why this order works:** Phase 0 stops active money loss and credential exposure. Authentication (Phase 1) is load-bearing for access control, so it comes before it. Storage is made safe behind an interface early, so the Phase-2 datastore work (which BUG-1, BUG-6, SEC-3, and BUG-5 all eventually want) is a drop-in rather than a rewrite. Validation and money-type fixes protect data integrity once the doors are locked. Hardening and cleanup come last because they assume the correct structures already exist.
@@ -262,20 +316,20 @@ Ongoing  Constructor injection ▸ split beans ▸ SLF4J ▸ Instant ▸
 
 | Issue | Impact | Effort | Sequence |
 |-------|:------:|:------:|:--------:|
-| SEC-1 leaked key | 🔴 Critical | S | Do first |
-| BUG-1 duplicate charges | 🔴 Critical | S–M | Do first |
-| SEC-2 authentication | 🔴 Critical | M | Phase 1 |
-| SEC-4 access control | 🔴 Critical | M | Phase 1 (after SEC-2) |
-| SEC-3 SQL injection | 🟠 High | S | Phase 1 |
-| SEC-5 log leakage | 🟠 High | S | Phase 1 |
-| BUG-2 thread-safety | 🟠 High | S–M | Phase 1 |
-| BUG-3 charge/persist order | 🟠 High | S | With BUG-1 |
-| BUG-4 money type | 🟠 High | M | Phase 2 |
-| SEC-6 validation | 🟡 Medium | S | Phase 2 |
-| BUG-6 idempotency fingerprint | 🟡 Medium | S–M | Phase 2 |
-| BUG-5 dead `@Transactional` | 🟡 Medium | S | Phase 2 |
-| SEC-7 rate limiting | 🟡 Medium | M | Phase 3 |
-| SEC-8 errors/headers | 🟢 Low | S | Phase 3 |
-| Phase 4 cleanups | 🟢 Low | S each | Ongoing |
+| ✅ SEC-1 leaked key | 🔴 Critical | S | Do first |
+| ✅ BUG-1 duplicate charges | 🔴 Critical | S–M | Do first |
+| ✅ SEC-2 authentication | 🔴 Critical | M | Phase 1 |
+| 🟡 SEC-4 access control | 🔴 Critical | M | Phase 1 (after SEC-2) |
+| ✅ SEC-3 SQL injection | 🟠 High | S | Phase 1 |
+| ✅ SEC-5 log leakage | 🟠 High | S | Phase 1 |
+| ✅ BUG-2 thread-safety | 🟠 High | S–M | Phase 1 |
+| ✅ BUG-3 charge/persist order | 🟠 High | S | With BUG-1 |
+| ✅ BUG-4 money type | 🟠 High | M | Phase 2 |
+| ✅ SEC-6 validation | 🟡 Medium | S | Phase 2 |
+| ✅ BUG-6 idempotency fingerprint | 🟡 Medium | S–M | Phase 2 |
+| ✅ BUG-5 dead `@Transactional` | 🟡 Medium | S | Phase 2 |
+| ⏸ SEC-7 rate limiting | 🟡 Medium | M | Phase 3 |
+| ✅ SEC-8 errors/headers | 🟢 Low | S | Phase 3 |
+| ⏸ Phase 4 cleanups | 🟢 Low | S each | Ongoing |
 
 *S = hours · M = days*

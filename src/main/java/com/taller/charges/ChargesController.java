@@ -1,5 +1,6 @@
 package com.taller.charges;
 
+import jakarta.validation.Valid;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
@@ -13,11 +14,9 @@ public class ChargesController {
     @Autowired private ChargeStore store;
 
     @PostMapping("/charges")
-    public ResponseEntity<Charge> createCharge(@RequestBody ChargeRequest req) {
-        if (req.idempotencyKey() == null || req.idempotencyKey().isBlank()) {
-            return ResponseEntity.badRequest().build();
-        }
-
+    public ResponseEntity<Charge> createCharge(@Valid @RequestBody ChargeRequest req) {
+        // Validation (SEC-6) runs via @Valid; a blank idempotency key is now rejected
+        // by @NotBlank instead of a manual check.
         Charge charge = service.createCharge(req);
         return ResponseEntity.status(201).body(charge);
     }
@@ -30,7 +29,8 @@ public class ChargesController {
 
     @GetMapping("/customers/search")
     public List<Charge> searchCustomers(@RequestParam String email) {
-        // Quick lookup by email for the support team
+        // NOTE: now gated behind API-key auth (SEC-2). Full per-owner access control
+        // (SEC-4) still requires a user-identity model — tracked in the roadmap.
         return store.findByEmail(email);
     }
 }

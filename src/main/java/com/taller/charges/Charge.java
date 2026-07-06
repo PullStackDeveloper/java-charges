@@ -1,8 +1,10 @@
 package com.taller.charges;
 
+import java.math.BigDecimal;
+
 public record Charge(
         String id,
-        double amount,
+        BigDecimal amount,
         String currency,
         String customerEmail,
         String status,
